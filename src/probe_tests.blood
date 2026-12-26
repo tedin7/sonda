@@ -1,0 +1,477 @@
+// Unit tests for wire-protocol codecs and real loopback socket tests for all 5 probes.
+
+priv fn build_mock_mongo_reply(ok_double_bits: u64, with_cluster_time: bool) -> std.bytes.Bytes {
+    let doc = std.bytes.Bytes.with_capacity(64)
+    doc.push_u32_le(0)
+    if with_cluster_time {
+        let sub = std.bytes.Bytes.with_capacity(32)
+        sub.push_u32_le(0)
+        sub.push_byte(0x11)
+        sub.push_str("clusterTime")
+        sub.push_byte(0)
+        sub.push_u64_le(1)
+        sub.push_byte(0)
+        sub.put_u32_le(0, sub.len().to_u32())
+
+        doc.push_byte(0x03)
+        doc.push_str("$$clusterTime")
+        doc.push_byte(0)
+        doc.push_bytes(sub.view_of())
+    }
+    doc.push_byte(0x01)
+    doc.push_str("ok")
+    doc.push_byte(0)
+    doc.push_u64_le(ok_double_bits)
+    doc.push_byte(0x11)
+    doc.push_str("operationTime")
+    doc.push_byte(0)
+    doc.push_u64_le(42)
+    doc.push_byte(0)
+    doc.put_u32_le(0, doc.len().to_u32())
+
+    let total: u32 = 16 + 4 + 1 + doc.len().to_u32()
+    let msg = std.bytes.Bytes.with_capacity(total.to_u64())
+    msg.push_u32_le(total)
+    msg.push_u32_le(99)
+    msg.push_u32_le(MONGO_REQ_ID)
+    msg.push_u32_le(MONGO_OP_MSG)
+    msg.push_u32_le(0)
+    msg.push_byte(0)
+    msg.push_bytes(doc.view_of())
+    msg
+}
+
+priv layer TestRedisEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "TEST_REDIS_PASS" {
+            return .Some("s3cr3t")
+        }
+        .None
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "wire_http_build_and_parse" {
+    let req = build_http_request("127.0.0.1", 8123, "/ping\r\nX-Injected: bad")
+    let req_str = req.into_str_lossy()
+    assert(req_str.starts_with("GET /pingX-Injected: bad HTTP/1.0\r\nHost: 127.0.0.1:8123\r\n"))
+
+    let ok_resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nOk.")
+    let v1 = parse_http_response(ok_resp, 0, "Ok.")
+    assert(v1.ok)
+    assert(v1.status_code == 200)
+
+    let v2 = parse_http_response(ok_resp, 200, "Nope")
+    assert(!v2.ok)
+
+    let err_resp = std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\n\r\ndown")
+    let v3 = parse_http_response(err_resp, 0, "")
+    assert(!v3.ok)
+    assert(v3.status_code == 503)
+
+    let v4 = parse_http_response(err_resp, 503, "down")
+    assert(v4.ok)
+}
+
+test "wire_redis_and_pg_and_mongo" {
+    let ping = build_redis_ping().into_str_lossy()
+    assert(ping == "*1\r\n$$4\r\nPING\r\n")
+
+    let v_pong = check_resp_simple(std.bytes.of_str("+PONG\r\n"), "+PONG")
+    assert(v_pong.ok)
+
+    let v_err = check_resp_simple(std.bytes.of_str("-NOAUTH Authentication required.\r\n"), "+PONG")
+    assert(!v_err.ok)
+
+    let pg_req = build_pg_ssl_request()
+    assert(pg_req.len() == 8)
+    assert(pg_req.byte(0) == 0x00 && pg_req.byte(3) == 0x08)
+    assert(pg_req.byte(4) == 0x04 && pg_req.byte(5) == 0xd2 && pg_req.byte(6) == 0x16 && pg_req.byte(7) == 0x2f)
+
+    let pg_n: [u8; 1] = [78]
+    let pg_s: [u8; 1] = [83]
+    let pg_bad: [u8; 1] = [69]
+    assert(check_pg_ssl_reply(pg_n).ok)
+    assert(check_pg_ssl_reply(pg_s).ok)
+    assert(!check_pg_ssl_reply(pg_bad).ok)
+
+    let mongo_req = build_mongo_ping()
+    assert(mongo_req.len() == 51)
+    assert(read_u32_le(mongo_req.view_of(), 0) == 51)
+    assert(read_u32_le(mongo_req.view_of(), 12) == MONGO_OP_MSG)
+
+    let reply_ok = build_mock_mongo_reply(0x3ff0_0000_0000_0000, true)
+    assert(parse_mongo_ping_response(reply_ok.view_of()).ok)
+
+    let reply_fail = build_mock_mongo_reply(0, true)
+    assert(!parse_mongo_ping_response(reply_fail.view_of()).ok)
+}
+
+test "loopback_tcp_ok_and_refused" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = match try std.sys.Net.local_port(listener) {
+            .Ok(p) => p,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert(false)
+                return
+            },
+        }
+
+        let t = TargetConfig { name: "tcp-ok", kind: .Tcp, host: "127.0.0.1", port: port, timeout_ms: 1000 }
+        let out = run_probe(t)
+        assert(out.ok)
+
+        std.sys.Net.close_quiet(move listener)
+
+        let t_closed = TargetConfig { name: "tcp-closed", kind: .Tcp, host: "127.0.0.1", port: port, timeout_ms: 1000 }
+        let out_closed = run_probe(t_closed)
+        assert(!out_closed.ok)
+    }
+}
+
+test "loopback_http_probe" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                {
+                    let c1 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let b1 = std.bytes.Bytes.with_capacity(256)
+                    let _ = std.sys.Net.recv_upto(c1, mut b1, 256)?
+                    std.sys.Net.send(c1, std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nOk."))?
+                }
+                {
+                    let c2 = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let b2 = std.bytes.Bytes.with_capacity(256)
+                    let _ = std.sys.Net.recv_upto(c2, mut b2, 256)?
+                    std.sys.Net.send(c2, std.bytes.of_str("HTTP/1.0 500 Err\r\n\r\nbad"))?
+                }
+            }
+
+            let t1 = TargetConfig { name: "ch", kind: .Http, host: "127.0.0.1", port: port, path: "/ping", expect: "Ok.", timeout_ms: 1000 }
+            let r1 = run_probe(t1)
+            assert(r1.ok)
+            assert(r1.status_code == 200)
+
+            let t2 = TargetConfig { name: "ch-bad", kind: .Http, host: "127.0.0.1", port: port, path: "/ping", expect: "Ok.", timeout_ms: 1000 }
+            let r2 = run_probe(t2)
+            assert(!r2.ok)
+            assert(r2.status_code == 500)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "loopback_redis_probe_and_auth" {
+    provide { std.sys.Clock.Live, TestRedisEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                // 1) Plain PING -> +PONG
+                let c1 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c1)
+                let b1 = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(c1, mut b1, 64)?
+                if b1.into_str_lossy().contains("PING") {
+                    std.sys.Net.send(c1, std.bytes.of_str("+PONG\r\n"))?
+                }
+
+                // 2) AUTH s3cr3t -> +OK, then PING -> +PONG
+                let c2 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c2)
+                let b2 = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(c2, mut b2, 64)?
+                if b2.into_str_lossy().contains("s3cr3t") {
+                    std.sys.Net.send(c2, std.bytes.of_str("+OK\r\n"))?
+                    let b2b = std.bytes.Bytes.with_capacity(64)
+                    let _ = std.sys.Net.recv_upto(c2, mut b2b, 64)?
+                    std.sys.Net.send(c2, std.bytes.of_str("+PONG\r\n"))?
+                } else {
+                    std.sys.Net.send(c2, std.bytes.of_str("-WRONGPASS\r\n"))?
+                }
+
+                // 3) NOAUTH failure
+                let c3 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c3)
+                let b3 = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(c3, mut b3, 64)?
+                std.sys.Net.send(c3, std.bytes.of_str("-NOAUTH required\r\n"))?
+            }
+
+            let r1 = run_probe(TargetConfig { name: "r1", kind: .Redis, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(r1.ok)
+
+            let r2 = run_probe(TargetConfig { name: "r2", kind: .Redis, host: "127.0.0.1", port: port, auth_env: "TEST_REDIS_PASS", timeout_ms: 1000 })
+            assert(r2.ok)
+
+            let r3 = run_probe(TargetConfig { name: "r3", kind: .Redis, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(!r3.ok)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "loopback_pg_probe" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let c1 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c1)
+                let b1 = std.bytes.Bytes.with_capacity(16)
+                let _ = std.sys.Net.recv_upto(c1, mut b1, 16)?
+                if b1.len() == 8 && b1.byte(4) == 0x04 && b1.byte(5) == 0xd2 && b1.byte(6) == 0x16 && b1.byte(7) == 0x2f {
+                    let ok_n: [u8; 1] = [78]
+                    std.sys.Net.send(c1, ok_n)?
+                }
+
+                let c2 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c2)
+                let b2 = std.bytes.Bytes.with_capacity(16)
+                let _ = std.sys.Net.recv_upto(c2, mut b2, 16)?
+                let ok_s: [u8; 1] = [83]
+                std.sys.Net.send(c2, ok_s)?
+
+                let c3 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c3)
+                let b3 = std.bytes.Bytes.with_capacity(16)
+                let _ = std.sys.Net.recv_upto(c3, mut b3, 16)?
+                let bad_x: [u8; 1] = [88]
+                std.sys.Net.send(c3, bad_x)?
+            }
+
+            let r1 = run_probe(TargetConfig { name: "pg-n", kind: .Pg, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(r1.ok)
+            assert(r1.detail == "pg ssl=N")
+
+            let r2 = run_probe(TargetConfig { name: "pg-s", kind: .Pg, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(r2.ok)
+            assert(r2.detail == "pg ssl=S")
+
+            let r3 = run_probe(TargetConfig { name: "pg-bad", kind: .Pg, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(!r3.ok)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "loopback_mongo_probe" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let c1 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c1)
+                let b1 = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(c1, mut b1, 64)?
+                if b1.len() == 51 && read_u32_le(b1.view_of(), 12) == MONGO_OP_MSG {
+                    let reply = build_mock_mongo_reply(0x3ff0_0000_0000_0000, true)
+                    std.sys.Net.send(c1, reply.view_of())?
+                }
+
+                let c2 = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move c2)
+                let b2 = std.bytes.Bytes.with_capacity(64)
+                let _ = std.sys.Net.recv_upto(c2, mut b2, 64)?
+                let reply_fail = build_mock_mongo_reply(0, false)
+                std.sys.Net.send(c2, reply_fail.view_of())?
+            }
+
+            let r1 = run_probe(TargetConfig { name: "mongo-ok", kind: .Mongo, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(r1.ok)
+            assert(r1.detail == "mongo ok=1")
+
+            let r2 = run_probe(TargetConfig { name: "mongo-bad", kind: .Mongo, host: "127.0.0.1", port: port, timeout_ms: 1000 })
+            assert(!r2.ok)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "loopback_timeout_on_silent_peer" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let r = run_probe(TargetConfig { name: "pg-hang", kind: .Pg, host: "127.0.0.1", port: port, timeout_ms: 60 })
+        assert(!r.ok)
+        assert(r.detail == "timeout")
+    }
+}
+
+test "config_parse_valid_and_invalid" {
+    let valid_json = """
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 9199,
+  "default_timeout_ms": 1500,
+  "default_interval_ms": 5000,
+  "targets": [
+    {"name": "api", "kind": "http", "host": "127.0.0.1", "port": 8080, "path": "/health", "expect": "ok"},
+    {"name": "db", "kind": "pg", "host": "127.0.0.1", "port": 5432},
+    {"name": "cache", "kind": "redis", "host": "127.0.0.1", "port": 6379, "auth_env": "REDIS_PASS"},
+    {"name": "docdb", "kind": "mongo", "host": "127.0.0.1", "port": 27017},
+    {"name": "raw", "kind": "tcp", "host": "127.0.0.1", "port": 9000, "timeout_ms": 500}
+  ]
+}
+"""
+    let cfg = parse_config_json(valid_json)?
+    assert(cfg.listen_host == "127.0.0.1")
+    assert(cfg.listen_port == 9199)
+    assert(cfg.targets.len() == 5)
+    assert(cfg.targets[0].path == "/health")
+    assert(cfg.targets[0].expect == "ok")
+    assert(cfg.targets[1].timeout_ms == 1500)
+    assert(cfg.targets[2].auth_env == "REDIS_PASS")
+    assert(cfg.targets[4].timeout_ms == 500)
+
+    let bad_empty = try parse_config_json("{\"targets\":[]}")
+    assert(bad_empty is .Err(_))
+
+    let bad_kind = try parse_config_json("{\"targets\":[{\"name\":\"x\",\"kind\":\"ftp\",\"host\":\"127.0.0.1\",\"port\":21}]}")
+    assert(bad_kind is .Err(_))
+
+    let bad_port = try parse_config_json("{\"targets\":[{\"name\":\"x\",\"kind\":\"tcp\",\"host\":\"127.0.0.1\",\"port\":70000}]}")
+    assert(bad_port is .Err(_))
+}
+
+test "http_request_line_and_json_roundtrip" {
+    let .Some(r1) = parse_http_request_line(std.bytes.of_str("GET /status?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")) else {
+        assert(false)
+        return
+    }
+    assert(r1.method == "GET")
+    assert(r1.path == "/status")
+
+    let .Some(r2) = parse_http_request_line(std.bytes.of_str("HEAD /health HTTP/1.0\r\n\r\n")) else {
+        assert(false)
+        return
+    }
+    assert(r2.method == "HEAD")
+    assert(r2.path == "/health")
+
+    let t = TargetConfig { name: "svc", kind: .Http, host: "127.0.0.1", port: 8080 }
+    let o = ProbeOutcome.pass(123, 200, "HTTP 200")
+    let j = encode_once_json(t, o)
+    let parsed = std.json.Value.parse(j)?
+    assert(parsed.is_object())
+}
+
+test "loopback_daemon_health_and_status" {
+    provide { std.sys.Clock.Live, TestRedisEnv, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let svc_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move svc_listener)
+        let svc_port = std.sys.Net.local_port(svc_listener)?
+
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move port_ch)
+
+        scope {
+            let d = fork {
+                let dl = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                match try std.sys.Net.local_port(dl) {
+                    .Err(_) => {
+                        std.sys.Net.close_quiet(move dl)
+                        2
+                    },
+                    .Ok(dp) => {
+                        let _ = port_ch.send(dp)
+                        let targets: Vec<TargetConfig> = Vec.new()
+                        targets.push(TargetConfig {
+                            name: "local-tcp",
+                            kind: .Tcp,
+                            host: "127.0.0.1",
+                            port: svc_port,
+                            timeout_ms: 500,
+                            interval_ms: 5000,
+                        })
+                        let cfg = DaemonConfig {
+                            listen_host: "127.0.0.1",
+                            listen_port: dp,
+                            default_timeout_ms: 500,
+                            default_interval_ms: 5000,
+                            targets: targets,
+                        }
+                        run_daemon_with_listener(cfg, move dl, 3)
+                    },
+                }
+            }
+
+            let daemon_port = match try port_ch.recv() {
+                .Ok(p) => p,
+                .Err(_) => {
+                    std.tasks.Task.cancel(move d)
+                    assert(false)
+                    return
+                },
+            }
+
+            let h = run_probe(TargetConfig {
+                name: "daemon-health",
+                kind: .Http,
+                host: "127.0.0.1",
+                port: daemon_port,
+                path: "/health",
+                expect: "\"status\":\"ok\"",
+                expect_status: 200,
+                timeout_ms: 2000,
+            })
+            assert(h.ok)
+
+            let st = run_probe(TargetConfig {
+                name: "daemon-status",
+                kind: .Http,
+                host: "127.0.0.1",
+                port: daemon_port,
+                path: "/status",
+                expect: "\"local-tcp\"",
+                expect_status: 200,
+                timeout_ms: 2000,
+            })
+            assert(st.ok)
+
+            let nf = run_probe(TargetConfig {
+                name: "daemon-404",
+                kind: .Http,
+                host: "127.0.0.1",
+                port: daemon_port,
+                path: "/missing",
+                expect_status: 404,
+                timeout_ms: 2000,
+            })
+            assert(nf.ok)
+            assert(nf.status_code == 404)
+
+            let res = std.tasks.Task.join(move d)
+            match res {
+                .Ok(rc) => assert(rc == 0),
+                .Err(_) => assert(false),
+            }
+        }
+    }
+}

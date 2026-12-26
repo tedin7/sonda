@@ -1,0 +1,260 @@
+// Persistent single-threaded epoll healthcheck daemon.
+// Logs startup summary and UP/DOWN state transitions only; serves `/health` and `/status`.
+
+priv const LISTENER_TOKEN: u64 = 100
+priv const MAX_WAIT_NS: u64 = 60000000000 // 60 s cap
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn init_states(targets: [TargetConfig], now_ns: u64) -> Vec<TargetState> {
+    let states: Vec<TargetState> = Vec.with_capacity(targets.len())
+    loop (i: u64 = 0) {
+        if i >= targets.len() {
+            break
+        }
+        let t = targets[i]
+        states.push(TargetState {
+            config: TargetConfig {
+                name: t.name.clone(),
+                kind: t.kind,
+                host: t.host.clone(),
+                port: t.port,
+                path: t.path.clone(),
+                expect: t.expect.clone(),
+                expect_status: t.expect_status,
+                auth_env: t.auth_env.clone(),
+                timeout_ms: t.timeout_ms,
+                interval_ms: t.interval_ms,
+            },
+            initialized: false,
+            healthy: false,
+            last_latency_us: 0,
+            last_status_code: 0,
+            last_detail: "pending",
+            last_checked: "",
+            last_transition: "",
+            checks_total: 0,
+            failures_total: 0,
+            consecutive_failures: 0,
+            next_due_ns: now_ns,
+        })
+        continue(i + 1)
+    }
+    states
+}
+
+priv fn apply_probe_outcome(
+    mut state: TargetState,
+    outcome: ProbeOutcome,
+    now_ns: u64,
+    ts: str,
+) needs { std.sys.Stdio } {
+    let prev_init = state.initialized
+    let prev_ok = state.healthy
+
+    state.initialized = true
+    state.healthy = outcome.ok
+    state.last_latency_us = outcome.latency_us
+    state.last_status_code = outcome.status_code
+    state.last_detail = outcome.detail.clone()
+    state.last_checked = ts.clone()
+    state.checks_total += 1
+    if !outcome.ok {
+        state.failures_total += 1
+        state.consecutive_failures += 1
+    } else {
+        state.consecutive_failures = 0
+    }
+    state.next_due_ns = now_ns + (state.config.interval_ms * 1000000)
+
+    if !prev_init {
+        state.last_transition = ts.clone()
+        if !outcome.ok {
+            let kind_s = ProbeKind.as_str(state.config.kind)
+            std.sys.Stdio.eprintln(
+                "[$ts] INIT DOWN target=${state.config.name} kind=$kind_s addr=${state.config.host}:${state.config.port} latency_us=${outcome.latency_us} detail=\"${outcome.detail}\"",
+            )
+        }
+    } else if prev_ok != outcome.ok {
+        state.last_transition = ts.clone()
+        let transition = if outcome.ok { "DOWN -> UP" } else { "UP -> DOWN" }
+        let kind_s = ProbeKind.as_str(state.config.kind)
+        std.sys.Stdio.eprintln(
+            "[$ts] $transition target=${state.config.name} kind=$kind_s addr=${state.config.host}:${state.config.port} latency_us=${outcome.latency_us} detail=\"${outcome.detail}\"",
+        )
+    }
+}
+
+priv fn drain_http_accepts(
+    listener: view std.os.Fd,
+    states: [TargetState],
+    started_ns: u64,
+    started_at: str,
+    mut io_poller: std.sys.Poller,
+    mut io_events: Vec<std.sys.PollEvent>,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (served: u64 = 0) {
+        if served >= 32 {
+            return served
+        }
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(client_fd) => {
+                let uptime_s = (std.sys.Clock.now() - started_ns) / 1000000000
+                serve_http_client(move client_fd, states, uptime_s, started_at, mut io_poller, mut io_events)
+                continue(served + 1)
+            },
+            .Err(_) => return served,
+        }
+    }
+}
+
+priv fn next_wait_ns(states: [TargetState], now_ns: u64) -> u64 {
+    let min_due = loop (i: u64 = 0, best: u64 = now_ns + MAX_WAIT_NS) {
+        if i >= states.len() {
+            break best
+        }
+        let d = states[i].next_due_ns
+        let next_best = if d < best { d } else { best }
+        continue(i + 1, next_best)
+    }
+    if min_due <= now_ns {
+        return 0
+    }
+    let diff = min_due - now_ns
+    if diff > MAX_WAIT_NS { MAX_WAIT_NS } else { diff }
+}
+
+/// Runs the persistent daemon loop (`max_http_requests == 0` runs forever; nonzero stops after serving N requests for tests).
+pub fn run_daemon_with_listener(
+    cfg: DaemonConfig,
+    move listener: std.os.Fd,
+    max_http_requests: u64,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    defer std.sys.Net.close_quiet(move listener)
+
+    let nb = try std.sys.Net.set_nonblocking(listener, true)
+    if nb is .Err(_) {
+        std.sys.Stdio.eprintln("blood-probe: failed to set listener non-blocking")
+        return 2
+    }
+
+    let bound_port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p,
+        .Err(_) => cfg.listen_port,
+    }
+
+    let daemon_poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("blood-probe: failed to open daemon poller")
+            return 2
+        },
+    }
+    let probe_poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => {
+            let _ = close_poller_best_effort(mut daemon_poller)
+            std.sys.Stdio.eprintln("blood-probe: failed to open probe poller")
+            return 2
+        },
+    }
+
+    let reg = try std.sys.Poll.register_fd(
+        mut daemon_poller,
+        listener.borrow(),
+        std.sys.Token { raw: LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg is .Err(_) {
+        let _ = close_poller_best_effort(mut probe_poller)
+        let _ = close_poller_best_effort(mut daemon_poller)
+        std.sys.Stdio.eprintln("blood-probe: failed to register listener")
+        return 2
+    }
+
+    let started_ns = std.sys.Clock.now()
+    let started_at = now_rfc3339()
+    let states = init_states(cfg.targets, started_ns)
+    let probe_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let daemon_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+    // Initial synchronous probe sweep before announcing readiness.
+    let healthy_init = loop (i: u64 = 0, ok_count: u64 = 0) {
+        if i >= states.len() {
+            break ok_count
+        }
+        let outcome = run_probe_with_poller(states[i].config, mut probe_poller, mut probe_events)
+        let now_ns = std.sys.Clock.now()
+        let ts = now_rfc3339()
+        let was_ok = outcome.ok
+        apply_probe_outcome(mut states[i], outcome, now_ns, ts)
+        let next_ok = if was_ok { ok_count + 1 } else { ok_count }
+        continue(i + 1, next_ok)
+    }
+
+    std.sys.Stdio.eprintln(
+        "[$started_at] blood-probe daemon listening on ${cfg.listen_host}:$bound_port targets=${states.len()} healthy=$healthy_init/${states.len()}",
+    )
+
+    loop (served_total: u64 = 0) {
+        let s1 = drain_http_accepts(listener, states, started_ns, started_at, mut probe_poller, mut probe_events)
+        let next_served = served_total + s1
+        if max_http_requests > 0 && next_served >= max_http_requests {
+            break
+        }
+
+        // Run any due target probes.
+        let now_before = std.sys.Clock.now()
+        loop (i: u64 = 0) {
+            if i >= states.len() {
+                break
+            }
+            if now_before >= states[i].next_due_ns {
+                let outcome = run_probe_with_poller(states[i].config, mut probe_poller, mut probe_events)
+                let done_ns = std.sys.Clock.now()
+                let ts = now_rfc3339()
+                apply_probe_outcome(mut states[i], outcome, done_ns, ts)
+            }
+            continue(i + 1)
+        }
+
+        let s2 = drain_http_accepts(listener, states, started_ns, started_at, mut probe_poller, mut probe_events)
+        let next_served2 = next_served + s2
+        if max_http_requests > 0 && next_served2 >= max_http_requests {
+            break
+        }
+
+        let wait_ns = next_wait_ns(states, std.sys.Clock.now())
+        match try std.sys.Poll.wait(mut daemon_poller, mut daemon_events, .Some(wait_ns)) {
+            .Ok(_) => {},
+            .Err(_) => std.sys.Clock.sleep(std.time.Duration { ns: 10000000 }),
+        }
+        continue(next_served2)
+    }
+
+    let _ = deregister_fd_best_effort(mut daemon_poller, listener.borrow())
+    let _ = close_poller_best_effort(mut probe_poller)
+    let _ = close_poller_best_effort(mut daemon_poller)
+    0
+}
+
+/// Binds the configured listen address and runs the daemon indefinitely.
+pub fn run_daemon(cfg: DaemonConfig) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let bind_addr = match try std.sys.SocketAddr.parse_ip(cfg.listen_host, cfg.listen_port) {
+        .Ok(a) => a,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("blood-probe: invalid listen_host '${cfg.listen_host}'")
+            return 2
+        },
+    }
+    let listener = match try std.sys.Net.listen(bind_addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("blood-probe: failed to listen on ${cfg.listen_host}:${cfg.listen_port}")
+            return 2
+        },
+    }
+    run_daemon_with_listener(cfg, move listener, 0)
+}

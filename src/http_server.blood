@@ -1,0 +1,197 @@
+// Minimal non-blocking HTTP/1.1 status server for `blood-probe daemon`.
+// Serves `GET /health` and `GET /status` JSON responses with bounded read/write deadlines.
+
+priv const HTTP_CLIENT_TOKEN: u64 = 2
+priv const MAX_REQ_BYTES: u64 = 4096
+priv const CLIENT_TIMEOUT_NS: u64 = 250000000 // 250 ms
+
+pub struct ParsedHttpReq {
+    pub method: str,
+    pub path: str,
+}
+
+/// Parses the HTTP request line (`METHOD /path HTTP/1.x`), stripping any query string.
+pub fn parse_http_request_line(raw: [u8]) -> Option<ParsedHttpReq> {
+    let line_end = loop (i: u64 = 0) {
+        if i >= raw.len() || raw[i] == 13 || raw[i] == 10 {
+            break i
+        }
+        continue(i + 1)
+    }
+    if line_end < 5 {
+        return .None
+    }
+    let sp1 = loop (i: u64 = 0) {
+        if i >= line_end { break line_end }
+        if raw[i] == 32 { break i }
+        continue(i + 1)
+    }
+    if sp1 == 0 || sp1 + 1 >= line_end {
+        return .None
+    }
+    let sp2 = loop (i: u64 = sp1 + 1) {
+        if i >= line_end { break line_end }
+        if raw[i] == 32 { break i }
+        continue(i + 1)
+    }
+    if sp2 <= sp1 + 1 {
+        return .None
+    }
+
+    let mb = std.bytes.Bytes.with_capacity(sp1)
+    loop (i: u64 = 0) {
+        if i >= sp1 { break }
+        mb.push_byte(raw[i])
+        continue(i + 1)
+    }
+    // Strip query string (?...) from path.
+    let path_end = loop (i: u64 = sp1 + 1) {
+        if i >= sp2 || raw[i] == 63 { break i }
+        continue(i + 1)
+    }
+    let pb = std.bytes.Bytes.with_capacity(path_end - (sp1 + 1))
+    loop (i: u64 = sp1 + 1) {
+        if i >= path_end { break }
+        pb.push_byte(raw[i])
+        continue(i + 1)
+    }
+    .Some(ParsedHttpReq {
+        method: mb.into_str_lossy(),
+        path: pb.into_str_lossy(),
+    })
+}
+
+priv fn build_http_json_reply(status_line: str, body: str, head_only: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(160 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    if !head_only {
+        out.push_str(body)
+    }
+    out
+}
+
+priv fn wait_client_io(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+    mut events: Vec<std.sys.PollEvent>,
+) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return false
+    }
+    let rem = deadline_ns - now
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: HTTP_CLIENT_TOKEN }, interest)
+    if reg is .Err(_) {
+        return false
+    }
+    let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+    let _ = deregister_fd_best_effort(mut poller, fd)
+    match waited {
+        .Ok(n) => n > 0 || std.sys.Poller.was_interrupted(poller),
+        .Err(_) => false,
+    }
+}
+
+priv fn send_client_best_effort(
+    fd: view std.os.Fd,
+    data: std.bytes.Bytes,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total = data.len()
+    loop (sent: u64 = 0) {
+        if sent >= total {
+            return
+        }
+        match try std.sys.Net.send_from(fd, data, sent) {
+            .Ok(n) => {
+                if n == 0 {
+                    return
+                }
+                continue(sent + n)
+            },
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if !wait_client_io(mut poller, fd.borrow(), std.sys.Interest.of(.Writable), deadline_ns, mut events) {
+                        return
+                    }
+                    continue(sent)
+                }
+                return
+            },
+        }
+    }
+}
+
+/// Serves one accepted non-blocking HTTP client connection and closes `client_fd`.
+pub fn serve_http_client(
+    move client_fd: std.os.Fd,
+    states: [TargetState],
+    uptime_s: u64,
+    started_at: str,
+    mut io_poller: std.sys.Poller,
+    mut io_events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    let deadline_ns = std.sys.Clock.now() + CLIENT_TIMEOUT_NS
+    let req_buf = std.bytes.Bytes.with_capacity(512)
+
+    // Read until we have at least the request line (\n) or hit MAX_REQ_BYTES / deadline.
+    loop () {
+        let has_nl = loop (i: u64 = 0) {
+            if i >= req_buf.len() { break false }
+            if req_buf.byte(i) == 10 { break true }
+            continue(i + 1)
+        }
+        if has_nl || req_buf.len() >= MAX_REQ_BYTES {
+            break
+        }
+        let room = MAX_REQ_BYTES - req_buf.len()
+        match try std.sys.Net.recv_upto(client_fd, mut req_buf, room) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                continue()
+            },
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    if !wait_client_io(mut io_poller, client_fd.borrow(), std.sys.Interest.of(.Readable), deadline_ns, mut io_events) {
+                        break
+                    }
+                    continue()
+                }
+                return
+            },
+        }
+    }
+
+    let reply = match parse_http_request_line(req_buf.view_of()) {
+        .None => build_http_json_reply("400 Bad Request", "{\"error\":\"bad request\"}", false),
+        .Some(req) => {
+            let is_get = req.method == "GET"
+            let is_head = req.method == "HEAD"
+            if !is_get && !is_head {
+                build_http_json_reply("405 Method Not Allowed", "{\"error\":\"method not allowed\"}", false)
+            } else if req.path == "/health" {
+                let hp = encode_health_json(states, uptime_s)
+                let code_str = if hp.all_healthy { "200 OK" } else { "503 Service Unavailable" }
+                build_http_json_reply(code_str, hp.json, is_head)
+            } else if req.path == "/status" || req.path == "/" {
+                let body = encode_status_json(states, uptime_s, started_at)
+                build_http_json_reply("200 OK", body, is_head)
+            } else {
+                build_http_json_reply("404 Not Found", "{\"error\":\"not found\"}", is_head)
+            }
+        },
+    }
+
+    send_client_best_effort(client_fd, reply, deadline_ns, mut io_poller, mut io_events)
+}

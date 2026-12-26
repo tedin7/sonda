@@ -1,0 +1,38 @@
+[Unit]
+Description=blood-probe multi-protocol healthcheck daemon
+Documentation=https://github.com/tedin7/blood-probe
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/local/bin/blood-probe daemon /etc/blood-probe/config.json
+Restart=on-failure
+RestartSec=2
+
+# Zero Linux capabilities required (unprivileged outbound sockets + loopback status bind).
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Strict sandboxing and resource caps.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+
+ReadOnlyPaths=/etc/blood-probe
+MemoryHigh=16M
+MemoryMax=32M
+CPUQuota=10%
+
+[Install]
+WantedBy=multi-user.target

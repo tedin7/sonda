@@ -1,0 +1,254 @@
+// CLI entrypoint for blood-probe: `once`, `check`, `daemon`, `version`, `help`.
+
+pub const VERSION: str = "0.1.0"
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte(10)
+    match try std.sys.Stdio.write_out_no_sigpipe(out.view_of()) {
+        .Ok(_) => {},
+        .Err(_) => std.sys.Stdio.eprintln("blood-probe: failed to write stdout"),
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let text = """
+blood-probe $VERSION — fast, memory-safe multi-protocol healthcheck prober
+
+USAGE:
+  blood-probe once --kind <http|tcp|redis|pg|mongo> --host <ip|host> --port <u16> [OPTIONS]
+  blood-probe check <config.json>
+  blood-probe daemon <config.json>
+  blood-probe version | --version | -V
+  blood-probe help | --help | -h
+
+ONCE OPTIONS:
+  --kind <kind>           Protocol: http, tcp, redis, pg, mongo (required)
+  --host <host>           Target IP or hostname (required)
+  --port <u16>            Target TCP port 1..65535 (required)
+  --path <path>           HTTP request path (default: /)
+  --expect <substr>       Required substring in HTTP response body
+  --expect-status <code>  Exact expected HTTP status code (default: 200..399)
+  --auth-env <ENV_VAR>    Environment variable containing Redis AUTH password
+  --timeout-ms <ms>       End-to-end probe timeout in ms (default: 2000)
+  --name <label>          Target label in JSON output (default: <kind>:<host>:<port>)
+"""
+    match try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) {
+        .Ok(_) => {},
+        .Err(_) => std.sys.Stdio.eprintln("blood-probe: failed to write stdout"),
+    }
+}
+
+priv fn parse_u64_flag(val: str, flag: str) -> Option<u64> needs { std.sys.Stdio } {
+    let parsed: Option<u64> = try std.num.parse_u64(val)
+    match parsed {
+        .Some(n) => .Some(n),
+        .None => {
+            std.sys.Stdio.eprintln("blood-probe: invalid integer '$val' for $flag")
+            .None
+        },
+    }
+}
+
+priv fn cmd_once(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let kind_opt: Option<ProbeKind> = .None
+    let host: str = ""
+    let port: u16 = 0
+    let path: str = "/"
+    let expect: str = ""
+    let expect_status: u16 = 0
+    let auth_env: str = ""
+    let timeout_ms: u64 = 2000
+    let name: str = ""
+
+    let ok_parse = loop (i: u64 = 1) {
+        if i >= args.len() {
+            break true
+        }
+        let flag = args[i]
+        if flag == "--help" || flag == "-h" {
+            print_usage()
+            return 0
+        }
+        if i + 1 >= args.len() {
+            std.sys.Stdio.eprintln("blood-probe: missing value for $flag")
+            break false
+        }
+        let val = args[i + 1]
+        if flag == "--kind" {
+            match ProbeKind.parse(val) {
+                .Some(k) => kind_opt = .Some(k),
+                .None => {
+                    std.sys.Stdio.eprintln("blood-probe: unsupported kind '$val' (expected http, tcp, redis, pg, mongo)")
+                    break false
+                },
+            }
+        } else if flag == "--host" {
+            host = val.clone()
+        } else if flag == "--port" {
+            let .Some(p) = parse_u64_flag(val, "--port") else { break false }
+            if p < 1 || p > 65535 {
+                std.sys.Stdio.eprintln("blood-probe: port $p out of range 1..65535")
+                break false
+            }
+            port = p.to_u16()
+        } else if flag == "--path" {
+            path = val.clone()
+        } else if flag == "--expect" {
+            expect = val.clone()
+        } else if flag == "--expect-status" {
+            let .Some(sc) = parse_u64_flag(val, "--expect-status") else { break false }
+            if sc > 599 {
+                std.sys.Stdio.eprintln("blood-probe: expect-status $sc out of range")
+                break false
+            }
+            expect_status = sc.to_u16()
+        } else if flag == "--auth-env" {
+            auth_env = val.clone()
+        } else if flag == "--timeout-ms" {
+            let .Some(tm) = parse_u64_flag(val, "--timeout-ms") else { break false }
+            if tm < 10 || tm > 300000 {
+                std.sys.Stdio.eprintln("blood-probe: timeout-ms must be between 10 and 300000")
+                break false
+            }
+            timeout_ms = tm
+        } else if flag == "--name" {
+            name = val.clone()
+        } else {
+            std.sys.Stdio.eprintln("blood-probe: unknown option '$flag'")
+            break false
+        }
+        continue(i + 2)
+    }
+
+    if !ok_parse {
+        return 2
+    }
+    let .Some(kind) = kind_opt else {
+        std.sys.Stdio.eprintln("blood-probe: --kind is required")
+        return 2
+    }
+    if host.is_empty() {
+        std.sys.Stdio.eprintln("blood-probe: --host is required")
+        return 2
+    }
+    if port == 0 {
+        std.sys.Stdio.eprintln("blood-probe: --port is required")
+        return 2
+    }
+    let final_name = if name.is_empty() {
+        "${ProbeKind.as_str(kind)}:$host:$port"
+    } else {
+        name
+    }
+
+    let target = TargetConfig {
+        name: final_name,
+        kind: kind,
+        host: host,
+        port: port,
+        path: path,
+        expect: expect,
+        expect_status: expect_status,
+        auth_env: auth_env,
+        timeout_ms: timeout_ms,
+        interval_ms: 10000,
+    }
+    let outcome = run_probe(target)
+    write_stdout_line(encode_once_json(target, outcome))
+    if outcome.ok { 0 } else { 1 }
+}
+
+priv fn cmd_check(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("blood-probe: usage: blood-probe check <config.json>")
+        return 2
+    }
+    let cfg = match try load_config_file(args[1]) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-probe: ${e.msg}")
+            return 2
+        },
+    }
+
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("blood-probe: failed to open poller")
+            return 2
+        },
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let outcomes: Vec<ProbeOutcome> = Vec.with_capacity(cfg.targets.len())
+    let start_ns = std.sys.Clock.now()
+
+    let all_ok = loop (i: u64 = 0, ok_so_far: bool = true) {
+        if i >= cfg.targets.len() {
+            break ok_so_far
+        }
+        let outcome = run_probe_with_poller(cfg.targets[i], mut poller, mut events)
+        let next_ok = ok_so_far && outcome.ok
+        outcomes.push(outcome)
+        continue(i + 1, next_ok)
+    }
+
+    let _ = close_poller_best_effort(mut poller)
+    let total_us = (std.sys.Clock.now() - start_ns) / 1000
+    write_stdout_line(encode_check_json(cfg.targets, outcomes, all_ok, total_us))
+    if all_ok { 0 } else { 1 }
+}
+
+priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("blood-probe: usage: blood-probe daemon <config.json>")
+        return 2
+    }
+    let cfg = match try load_config_file(args[1]) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("blood-probe: ${e.msg}")
+            return 2
+        },
+    }
+    run_daemon(cfg)
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemStdio,
+    } {
+        let args = std.os.args()
+        if args.is_empty() {
+            print_usage()
+            return 2
+        }
+        let sub = args[0]
+        if sub == "once" {
+            return cmd_once(args)
+        }
+        if sub == "check" {
+            return cmd_check(args)
+        }
+        if sub == "daemon" {
+            return cmd_daemon(args)
+        }
+        if sub == "version" || sub == "--version" || sub == "-V" {
+            write_stdout_line("blood-probe $VERSION")
+            return 0
+        }
+        if sub == "help" || sub == "--help" || sub == "-h" {
+            print_usage()
+            return 0
+        }
+        std.sys.Stdio.eprintln("blood-probe: unknown subcommand '$sub' (run `blood-probe help`)")
+        2
+    }
+}

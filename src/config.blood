@@ -1,0 +1,165 @@
+// JSON configuration loader and validator for `blood-probe check` and `blood-probe daemon`.
+
+pub struct ConfigError {
+    pub msg: str,
+}
+
+priv fn get_opt_str(obj: view std.json.Value, key: str, default_val: str) -> str fails { ConfigError } {
+    match obj.get_view(key) {
+        .None => default_val.clone(),
+        .Some(v) => {
+            if v.is_null() {
+                return default_val.clone()
+            }
+            match v.as_str() {
+                .Some(s) => s,
+                .None => fail ConfigError { msg: "field '$key' must be a string" },
+            }
+        },
+    }
+}
+
+priv fn get_req_str(obj: view std.json.Value, key: str, ctx: str) -> str fails { ConfigError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail ConfigError { msg: "$ctx: missing required field '$key'" }
+    }
+    let .Some(s) = v.as_str() else {
+        fail ConfigError { msg: "$ctx: field '$key' must be a string" }
+    }
+    if s.is_empty() {
+        fail ConfigError { msg: "$ctx: field '$key' must not be empty" }
+    }
+    s
+}
+
+priv fn get_opt_u64(obj: view std.json.Value, key: str, default_val: u64) -> u64 fails { ConfigError } {
+    match obj.get_view(key) {
+        .None => default_val,
+        .Some(v) => {
+            if v.is_null() {
+                return default_val
+            }
+            match v.as_u64() {
+                .Some(n) => n,
+                .None => fail ConfigError { msg: "field '$key' must be a non-negative integer" },
+            }
+        },
+    }
+}
+
+priv fn get_req_port(obj: view std.json.Value, key: str, ctx: str) -> u16 fails { ConfigError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail ConfigError { msg: "$ctx: missing required field '$key'" }
+    }
+    let .Some(n) = v.as_u64() else {
+        fail ConfigError { msg: "$ctx: field '$key' must be an integer" }
+    }
+    if n < 1 || n > 65535 {
+        fail ConfigError { msg: "$ctx: port $n out of range 1..65535" }
+    }
+    n.to_u16()
+}
+
+/// Parses and validates a JSON configuration string.
+pub fn parse_config_json(text: str) -> DaemonConfig fails { ConfigError } {
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail ConfigError { msg: "invalid JSON syntax in config" },
+    }
+    if !root.is_object() {
+        fail ConfigError { msg: "config root must be a JSON object" }
+    }
+
+    let listen_host = get_opt_str(root, "listen_host", "127.0.0.1")?
+    let listen_port_u64 = get_opt_u64(root, "listen_port", 9199)?
+    if listen_port_u64 > 65535 {
+        fail ConfigError { msg: "listen_port $listen_port_u64 out of range 0..65535" }
+    }
+    let default_timeout_ms = get_opt_u64(root, "default_timeout_ms", 2000)?
+    if default_timeout_ms < 10 || default_timeout_ms > 300000 {
+        fail ConfigError { msg: "default_timeout_ms must be between 10 and 300000" }
+    }
+    let default_interval_ms = get_opt_u64(root, "default_interval_ms", 10000)?
+    if default_interval_ms < 50 || default_interval_ms > 86400000 {
+        fail ConfigError { msg: "default_interval_ms must be between 50 and 86400000" }
+    }
+
+    let .Some(targets_val) = root.get_view("targets") else {
+        fail ConfigError { msg: "config missing required 'targets' array" }
+    }
+    if !targets_val.is_array() {
+        fail ConfigError { msg: "config field 'targets' must be a JSON array" }
+    }
+    let count = targets_val.len()
+    if count == 0 {
+        fail ConfigError { msg: "config 'targets' array must contain at least one target" }
+    }
+
+    let targets: Vec<TargetConfig> = Vec.with_capacity(count)
+    loop (i: u64 = 0) {
+        if i >= count {
+            break
+        }
+        let ctx = "targets[$i]"
+        let .Some(tv) = targets_val.at_view(i) else {
+            fail ConfigError { msg: "$ctx: missing entry" }
+        }
+        if !tv.is_object() {
+            fail ConfigError { msg: "$ctx: entry must be a JSON object" }
+        }
+        let name = get_req_str(tv, "name", ctx)?
+        let kind_str = get_req_str(tv, "kind", ctx)?
+        let .Some(kind) = ProbeKind.parse(kind_str) else {
+            fail ConfigError { msg: "$ctx: unsupported kind '$kind_str' (expected http, tcp, redis, pg, mongo)" }
+        }
+        let host = get_req_str(tv, "host", ctx)?
+        let port = get_req_port(tv, "port", ctx)?
+        let path = get_opt_str(tv, "path", "/")?
+        let expect = get_opt_str(tv, "expect", "")?
+        let expect_status_u64 = get_opt_u64(tv, "expect_status", 0)?
+        if expect_status_u64 > 599 {
+            fail ConfigError { msg: "$ctx: expect_status $expect_status_u64 out of range" }
+        }
+        let auth_env = get_opt_str(tv, "auth_env", "")?
+        let timeout_ms = get_opt_u64(tv, "timeout_ms", default_timeout_ms)?
+        if timeout_ms < 10 || timeout_ms > 300000 {
+            fail ConfigError { msg: "$ctx: timeout_ms must be between 10 and 300000" }
+        }
+        let interval_ms = get_opt_u64(tv, "interval_ms", default_interval_ms)?
+        if interval_ms < 50 || interval_ms > 86400000 {
+            fail ConfigError { msg: "$ctx: interval_ms must be between 50 and 86400000" }
+        }
+        targets.push(TargetConfig {
+            name: name,
+            kind: kind,
+            host: host,
+            port: port,
+            path: path,
+            expect: expect,
+            expect_status: expect_status_u64.to_u16(),
+            auth_env: auth_env,
+            timeout_ms: timeout_ms,
+            interval_ms: interval_ms,
+        })
+        continue(i + 1)
+    }
+
+    DaemonConfig {
+        listen_host: listen_host,
+        listen_port: listen_port_u64.to_u16(),
+        default_timeout_ms: default_timeout_ms,
+        default_interval_ms: default_interval_ms,
+        targets: targets,
+    }
+}
+
+/// Reads and parses a JSON configuration file from disk.
+pub fn load_config_file(path: str) -> DaemonConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ConfigError { msg: "failed to read config file '$path'" },
+        std.Malformed { .. } => fail ConfigError { msg: "config file '$path' is not valid UTF-8" },
+    }
+    parse_config_json(text)?
+}

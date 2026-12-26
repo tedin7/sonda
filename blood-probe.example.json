@@ -1,0 +1,62 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 9199,
+  "default_timeout_ms": 2000,
+  "default_interval_ms": 10000,
+  "targets": [
+    {
+      "name": "example-http",
+      "kind": "http",
+      "host": "127.0.0.1",
+      "port": 8080,
+      "path": "/health",
+      "expect": "ok",
+      "expect_status": 200,
+      "timeout_ms": 1500,
+      "interval_ms": 10000
+    },
+    {
+      "name": "example-clickhouse",
+      "kind": "http",
+      "host": "127.0.0.1",
+      "port": 8123,
+      "path": "/ping",
+      "expect": "Ok.",
+      "timeout_ms": 1500,
+      "interval_ms": 15000
+    },
+    {
+      "name": "example-postgres",
+      "kind": "pg",
+      "host": "127.0.0.1",
+      "port": 5432,
+      "timeout_ms": 1500,
+      "interval_ms": 10000
+    },
+    {
+      "name": "example-mongo",
+      "kind": "mongo",
+      "host": "127.0.0.1",
+      "port": 27017,
+      "timeout_ms": 1500,
+      "interval_ms": 10000
+    },
+    {
+      "name": "example-redis",
+      "kind": "redis",
+      "host": "127.0.0.1",
+      "port": 6379,
+      "auth_env": "REDIS_PASSWORD",
+      "timeout_ms": 1000,
+      "interval_ms": 10000
+    },
+    {
+      "name": "example-tcp",
+      "kind": "tcp",
+      "host": "192.0.2.10",
+      "port": 9000,
+      "timeout_ms": 1000,
+      "interval_ms": 30000
+    }
+  ]
+}

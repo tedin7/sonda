@@ -1,0 +1,407 @@
+// Live wire-protocol prober over `std.sys.Net` + `std.sys.Poll` + `std.sys.Dns` + `std.sys.Clock`.
+// Enforces a single end-to-end monotonic deadline across connect, write, and read.
+
+priv const PROBE_TOKEN: u64 = 1
+
+pub fn deregister_fd_best_effort(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    match try std.sys.Poll.deregister_fd(mut poller, fd) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn close_poller_best_effort(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv const MAX_HTTP_BYTES: u64 = 65536
+priv const MAX_REDIS_BYTES: u64 = 4096
+
+priv enum NetErr {
+    TimedOut,
+    Failed { msg: str },
+}
+
+priv fn io_detail(e: std.sys.IoError) -> str {
+    match e.kind {
+        .TimedOut => "timeout",
+        .Denied => "permission denied",
+        .NotFound => "not found",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+        .Invalid => "invalid address or socket",
+        .Other { code } => if code == std.os.ECONNREFUSED {
+            "connection refused"
+        } else if code == std.os.ECONNRESET {
+            "connection reset"
+        } else if code == std.os.EHOSTUNREACH {
+            "host unreachable"
+        } else if code == std.os.ENETUNREACH {
+            "network unreachable"
+        } else if code == std.os.ETIMEDOUT {
+            "timeout"
+        } else {
+            "io error (errno $code)"
+        },
+        _ => "io error",
+    }
+}
+
+priv fn remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return .None
+    }
+    .Some(deadline_ns - now)
+}
+
+priv fn resolve_target(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { NetErr } {
+    match try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(addr) => return addr,
+        .Err(_) => {},
+    }
+    let addrs = match try std.sys.Dns.resolve(host) {
+        .Ok(v) => v,
+        .Err(_) => fail .Failed { msg: "dns lookup failed for $host" },
+    }
+    if addrs.is_empty() {
+        fail .Failed { msg: "dns returned no addresses for $host" }
+    }
+    let first = addrs[0]
+    match try std.sys.SocketAddr.parse_ip(first, port) {
+        .Ok(addr) => addr,
+        .Err(_) => fail .Failed { msg: "invalid resolved ip $first" },
+    }
+}
+
+priv fn wait_fd_ready(
+    mut poller: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+    mut events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    let .Some(rem) = remaining_ns(deadline_ns) else {
+        fail .TimedOut
+    }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: PROBE_TOKEN }, interest)
+    match reg {
+        .Err(e) => fail .Failed { msg: io_detail(e) },
+        .Ok(_) => {},
+    }
+    let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(rem))
+    let _ = deregister_fd_best_effort(mut poller, fd)
+    match waited {
+        .Err(e) => fail .Failed { msg: io_detail(e) },
+        .Ok(n) => {
+            if n == 0 {
+                if std.sys.Poller.was_interrupted(poller) {
+                    return
+                }
+                fail .TimedOut
+            }
+        },
+    }
+}
+
+priv fn connect_deadline(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    let started = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Failed { msg: io_detail(std.sys.IoError { kind: kind, path: path }) },
+    }
+    match started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            loop () {
+                let w = try wait_fd_ready(
+                    mut poller,
+                    fd.borrow(),
+                    std.sys.Interest.of(.Writable),
+                    deadline_ns,
+                    mut events,
+                )
+                match w {
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move fd)
+                        fail err
+                    },
+                    .Ok(_) => {
+                        if events.is_empty() {
+                            continue()
+                        }
+                        match try std.sys.Net.connect_finish(fd) {
+                            .Ok(_) => return fd,
+                            .Err(e) => {
+                                std.sys.Net.close_quiet(move fd)
+                                fail .Failed { msg: io_detail(e) }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+priv fn send_all_deadline(
+    fd: view std.os.Fd,
+    data: std.bytes.Bytes,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    let total = data.len()
+    loop (sent: u64 = 0) {
+        if sent >= total {
+            return
+        }
+        match try std.sys.Net.send_from(fd, data, sent) {
+            .Ok(n) => {
+                if n == 0 {
+                    fail .Failed { msg: "socket closed during write" }
+                }
+                continue(sent + n)
+            },
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    wait_fd_ready(
+                        mut poller,
+                        fd.borrow(),
+                        std.sys.Interest.of(.Writable),
+                        deadline_ns,
+                        mut events,
+                    )?
+                    continue(sent)
+                }
+                fail .Failed { msg: io_detail(e) }
+            },
+        }
+    }
+}
+
+/// Reads once (returning `0` on clean EOF) before `deadline_ns`.
+priv fn recv_once_deadline(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    loop () {
+        match try std.sys.Net.recv_upto(fd, mut buf, max_bytes) {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if e.kind == .WouldBlock {
+                    wait_fd_ready(
+                        mut poller,
+                        fd.borrow(),
+                        std.sys.Interest.of(.Readable),
+                        deadline_ns,
+                        mut events,
+                    )?
+                    continue()
+                }
+                fail .Failed { msg: io_detail(e) }
+            },
+        }
+    }
+}
+
+priv fn recv_exact_deadline(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    loop () {
+        if buf.len() >= want {
+            return
+        }
+        let need = want - buf.len()
+        let n = recv_once_deadline(fd, mut buf, need, deadline_ns, mut poller, mut events)?
+        if n == 0 {
+            fail .Failed { msg: "unexpected eof" }
+        }
+        continue()
+    }
+}
+
+priv fn recv_until_newline(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    loop () {
+        let has_nl = loop (i: u64 = 0) {
+            if i >= buf.len() { break false }
+            if buf.byte(i) == 10 { break true }
+            continue(i + 1)
+        }
+        if has_nl || buf.len() >= max_bytes {
+            return
+        }
+        let room = max_bytes - buf.len()
+        let n = recv_once_deadline(fd, mut buf, room, deadline_ns, mut poller, mut events)?
+        if n == 0 {
+            return
+        }
+        continue()
+    }
+}
+
+priv fn probe_http_fd(
+    fd: view std.os.Fd,
+    target: TargetConfig,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> WireVerdict needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    let req = build_http_request(target.host, target.port, target.path)
+    send_all_deadline(fd, req, deadline_ns, mut poller, mut events)?
+
+    let resp = std.bytes.Bytes.with_capacity(1024)
+    loop () {
+        if resp.len() >= MAX_HTTP_BYTES {
+            break
+        }
+        let room = MAX_HTTP_BYTES - resp.len()
+        let n = recv_once_deadline(fd, mut resp, room, deadline_ns, mut poller, mut events)?
+        if n == 0 {
+            break
+        }
+        continue()
+    }
+    parse_http_response(resp.view_of(), target.expect_status, target.expect)
+}
+
+priv fn probe_redis_fd(
+    fd: view std.os.Fd,
+    target: TargetConfig,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> WireVerdict needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env } fails { NetErr } {
+    if !target.auth_env.is_empty() {
+        let .Some(password) = std.sys.Env.var(target.auth_env) else {
+            return WireVerdict { ok: false, status_code: 0, detail: "missing env var ${target.auth_env}" }
+        }
+        let auth_cmd = build_redis_auth(password)
+        send_all_deadline(fd, auth_cmd, deadline_ns, mut poller, mut events)?
+        let auth_buf = std.bytes.Bytes.with_capacity(64)
+        recv_until_newline(fd, mut auth_buf, MAX_REDIS_BYTES, deadline_ns, mut poller, mut events)?
+        let auth_v = check_resp_simple(auth_buf.view_of(), "+OK")
+        if !auth_v.ok {
+            return auth_v
+        }
+    }
+
+    let ping_cmd = build_redis_ping()
+    send_all_deadline(fd, ping_cmd, deadline_ns, mut poller, mut events)?
+    let resp = std.bytes.Bytes.with_capacity(64)
+    recv_until_newline(fd, mut resp, MAX_REDIS_BYTES, deadline_ns, mut poller, mut events)?
+    check_resp_simple(resp.view_of(), "+PONG")
+}
+
+priv fn probe_pg_fd(
+    fd: view std.os.Fd,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> WireVerdict needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    let req = build_pg_ssl_request()
+    send_all_deadline(fd, req, deadline_ns, mut poller, mut events)?
+    let resp = std.bytes.Bytes.with_capacity(8)
+    recv_exact_deadline(fd, mut resp, 1, deadline_ns, mut poller, mut events)?
+    check_pg_ssl_reply(resp.view_of())
+}
+
+priv fn probe_mongo_fd(
+    fd: view std.os.Fd,
+    deadline_ns: u64,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> WireVerdict needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetErr } {
+    let req = build_mongo_ping()
+    send_all_deadline(fd, req, deadline_ns, mut poller, mut events)?
+
+    let resp = std.bytes.Bytes.with_capacity(256)
+    recv_exact_deadline(fd, mut resp, 4, deadline_ns, mut poller, mut events)?
+    let msg_len = read_u32_le(resp.view_of(), 0).to_u64()
+    if msg_len < 26 || msg_len > MONGO_MAX_RESPONSE_BYTES {
+        return WireVerdict { ok: false, status_code: 0, detail: "mongo invalid frame length $msg_len" }
+    }
+    recv_exact_deadline(fd, mut resp, msg_len, deadline_ns, mut poller, mut events)?
+    parse_mongo_ping_response(resp.view_of())
+}
+
+/// Runs one probe against `target` reusing `poller` and `events` to avoid per-probe allocations.
+pub fn run_probe_with_poller(
+    target: TargetConfig,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+) -> ProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env } {
+    let start_ns = std.sys.Clock.now()
+    let timeout_ms = if target.timeout_ms == 0 { 2000 } else { target.timeout_ms }
+    let deadline_ns = start_ns + (timeout_ms * 1000000)
+
+    let addr = match try resolve_target(target.host, target.port) {
+        .Ok(a) => a,
+        .Err(.TimedOut) => return ProbeOutcome.fail_with((std.sys.Clock.now() - start_ns) / 1000, 0, "timeout"),
+        .Err(.Failed { msg }) => return ProbeOutcome.fail_with((std.sys.Clock.now() - start_ns) / 1000, 0, msg),
+    }
+
+    let fd = match try connect_deadline(addr, deadline_ns, mut poller, mut events) {
+        .Ok(f) => f,
+        .Err(.TimedOut) => return ProbeOutcome.fail_with((std.sys.Clock.now() - start_ns) / 1000, 0, "timeout"),
+        .Err(.Failed { msg }) => return ProbeOutcome.fail_with((std.sys.Clock.now() - start_ns) / 1000, 0, msg),
+    }
+
+    let verdict_res: Result<WireVerdict, NetErr> = match target.kind {
+        .Tcp => .Ok(WireVerdict { ok: true, status_code: 0, detail: "tcp connected" }),
+        .Http => try probe_http_fd(fd, target, deadline_ns, mut poller, mut events),
+        .Redis => try probe_redis_fd(fd, target, deadline_ns, mut poller, mut events),
+        .Pg => try probe_pg_fd(fd, deadline_ns, mut poller, mut events),
+        .Mongo => try probe_mongo_fd(fd, deadline_ns, mut poller, mut events),
+    }
+
+    std.sys.Net.close_quiet(move fd)
+    let elapsed_us = (std.sys.Clock.now() - start_ns) / 1000
+
+    match verdict_res {
+        .Ok(v) => if v.ok {
+            ProbeOutcome.pass(elapsed_us, v.status_code, v.detail)
+        } else {
+            ProbeOutcome.fail_with(elapsed_us, v.status_code, v.detail)
+        },
+        .Err(.TimedOut) => ProbeOutcome.fail_with(elapsed_us, 0, "timeout"),
+        .Err(.Failed { msg }) => ProbeOutcome.fail_with(elapsed_us, 0, msg),
+    }
+}
+
+/// Convenience helper that opens a temporary `Poller` for a single probe.
+pub fn run_probe(target: TargetConfig) -> ProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Env } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(e) => return ProbeOutcome.fail_with(0, 0, io_detail(e)),
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let out = run_probe_with_poller(target, mut poller, mut events)
+    let _ = close_poller_best_effort(mut poller)
+    out
+}

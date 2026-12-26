@@ -1,0 +1,103 @@
+/// Supported wire-protocol probe kinds.
+@derive(std.Eq, Copy)
+pub enum ProbeKind {
+    Http,
+    Tcp,
+    Redis,
+    Pg,
+    Mongo,
+}
+
+pub fn ProbeKind.as_str(k: ProbeKind) -> str {
+    match k {
+        .Http => "http",
+        .Tcp => "tcp",
+        .Redis => "redis",
+        .Pg => "pg",
+        .Mongo => "mongo",
+    }
+}
+
+pub fn ProbeKind.parse(s: str) -> Option<ProbeKind> {
+    if s == "http" {
+        return .Some(.Http)
+    }
+    if s == "tcp" {
+        return .Some(.Tcp)
+    }
+    if s == "redis" {
+        return .Some(.Redis)
+    }
+    if s == "pg" || s == "postgres" || s == "postgresql" {
+        return .Some(.Pg)
+    }
+    if s == "mongo" || s == "mongodb" {
+        return .Some(.Mongo)
+    }
+    .None
+}
+
+/// Configuration for a single probed service target.
+pub struct TargetConfig {
+    pub name: str,
+    pub kind: ProbeKind,
+    pub host: str,
+    pub port: u16,
+    pub path: str = "/",
+    pub expect: str = "",
+    pub expect_status: u16 = 0,
+    pub auth_env: str = "",
+    pub timeout_ms: u64 = 2000,
+    pub interval_ms: u64 = 10000,
+}
+
+/// Daemon and batch-check configuration loaded from JSON.
+pub struct DaemonConfig {
+    pub listen_host: str = "127.0.0.1",
+    pub listen_port: u16 = 9199,
+    pub default_timeout_ms: u64 = 2000,
+    pub default_interval_ms: u64 = 10000,
+    pub targets: Vec<TargetConfig>,
+}
+
+/// Result of executing one probe against one target.
+pub struct ProbeOutcome {
+    pub ok: bool,
+    pub latency_us: u64,
+    pub status_code: u16,
+    pub detail: str,
+}
+
+pub fn ProbeOutcome.pass(latency_us: u64, status_code: u16, detail: str) -> ProbeOutcome {
+    ProbeOutcome {
+        ok: true,
+        latency_us: latency_us,
+        status_code: status_code,
+        detail: detail.clone(),
+    }
+}
+
+pub fn ProbeOutcome.fail_with(latency_us: u64, status_code: u16, detail: str) -> ProbeOutcome {
+    ProbeOutcome {
+        ok: false,
+        latency_us: latency_us,
+        status_code: status_code,
+        detail: detail.clone(),
+    }
+}
+
+/// Runtime state tracked per target inside the daemon.
+pub struct TargetState {
+    pub config: TargetConfig,
+    pub initialized: bool,
+    pub healthy: bool,
+    pub last_latency_us: u64,
+    pub last_status_code: u16,
+    pub last_detail: str,
+    pub last_checked: str,
+    pub last_transition: str,
+    pub checks_total: u64,
+    pub failures_total: u64,
+    pub consecutive_failures: u64,
+    pub next_due_ns: u64,
+}

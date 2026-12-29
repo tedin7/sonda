@@ -1,5 +1,7 @@
 # blood-probe
 
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-probe.svg)](https://bloodpkg.org/pkg/tedin7/blood-probe/)
+
 A fast, ultra-lightweight, memory-safe multi-protocol healthcheck prober CLI and
 daemon written in pure [Blood](https://github.com/anomalyco/blood) (`v0.0.23`).
 

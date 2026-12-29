@@ -1,22 +1,22 @@
-# blood-probe
+# sonda
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-probe.svg)](https://bloodpkg.org/pkg/tedin7/blood-probe/)
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/sonda.svg)](https://bloodpkg.org/pkg/tedin7/sonda/)
 
 A fast, ultra-lightweight, memory-safe multi-protocol healthcheck prober CLI and
 daemon written in pure [Blood](https://github.com/anomalyco/blood) (`v0.0.23`).
 
-> **Note:** `blood-probe` is an **independent project, not part of Blood** or the
+> **Note:** `sonda` (package `blood_probe`) is an **independent project, not part of Blood** or the
 > official Blood organization.
 
-`blood-probe` speaks five real wire protocols directly over `std.sys.Net` and
+`sonda` speaks five real wire protocols directly over `std.sys.Net` and
 `std.sys.Poll` — with **zero `unsafe`**, **zero FFI**, and **zero child-process
 spawning** — replacing heavyweight per-service healthcheck scripts (`mongosh`,
 `pg_isready`, `redis-cli`, `curl`, bash `/dev/tcp` loops) with a single ~578 KiB
 native binary (~0.7 MiB PSS live daemon footprint).
 
-## Why blood-probe
+## Why sonda
 
-| Probe | Legacy tooling | blood-probe |
+| Probe | Legacy tooling | sonda |
 |---|---|---|
 | MongoDB | `mongosh` (Node.js runtime, ~275 MB RAM, >1s startup) | Native `OP_MSG` (opcode `2013`) BSON `{ "ping": 1, "$db": "admin" }` (<1 ms, <1 MiB PSS) |
 | PostgreSQL | `pg_isready` / `psql` fork + libpq | Native 8-byte `SSLRequest` checking postmaster `'N'`/`'S'` byte (zero fork, zero credentials) |

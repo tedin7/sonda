@@ -32,7 +32,9 @@ UMask=0077
 ReadOnlyPaths=/etc/blood-probe
 MemoryHigh=16M
 MemoryMax=32M
-CPUQuota=10%
+# A probe's measured latency includes the time the daemon is throttled: at 5% of
+# a core a quarter of the periods were throttled and healthy targets timed out.
+CPUQuota=50%
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>sonda — Mission Control Multi-Protocol Healthcheck Daemon in Blood</title>
+  <meta name="description" content="Ultra-lightweight pure Blood multi-protocol healthcheck CLI and epoll daemon speaking HTTP/1.0, PostgreSQL SSLRequest, Redis RESP, MongoDB OP_MSG, and TCP. Zero unsafe, zero FFI, 721 KiB PSS.">
+  <meta property="og:title" content="sonda — Multi-Protocol Healthcheck Prober in Pure Blood">
+  <meta property="og:description" content="Replace mongosh, pg_isready, redis-cli, and curl with one 577 KiB native binary (0.7 MiB PSS). Zero unsafe, zero FFI.">
+  <meta property="og:image" content="https://tedin7.github.io/sonda/site/share.png">
+  <meta property="og:url" content="https://tedin7.github.io/sonda/">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="sonda — Mission Control Health Prober">
+  <meta name="twitter:description" content="5 real wire probes over std.sys.Net and epoll. 0.7 MiB live PSS.">
+  <meta name="twitter:image" content="https://tedin7.github.io/sonda/site/share.png">
+  <link rel="canonical" href="https://tedin7.github.io/sonda/">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%2310b981' stroke-width='2' stroke-opacity='0.45'/%3E%3Ccircle cx='16' cy='16' r='4.5' fill='%2310b981'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #162033;
+      --surface-2: #1d2a42;
+      --border: #2a3b59;
+      --text: #e2e8f0;
+      --muted: #9db0c9;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --crimson: #f43f5e;
+      --mono: ui-monospace, "Liberation Mono", "DejaVu Sans Mono", Menlo, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", "Liberation Sans", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 85% 8%, rgba(16,185,129,0.09), transparent 40%), var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 16px;
+      line-height: 1.55;
+      font-variant-numeric: tabular-nums;
+    }
+    a { color: #5eead4; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+    header {
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.92);
+      position: sticky; top: 0; z-index: 20;
+    }
+    .nav { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; flex-wrap: wrap; }
+    .logo { font-family: var(--mono); font-weight: 700; font-size: 17px; color: var(--text); display: inline-flex; gap: 10px; align-items: center; }
+    .status-pill {
+      font-family: var(--mono); font-size: 11px; font-weight: 700; color: #6ee7b7;
+      border: 1px solid rgba(16,185,129,0.5); background: rgba(16,185,129,0.12);
+      padding: 3px 8px; border-radius: 999px;
+    }
+    .nav-links { display: flex; gap: 16px; font-family: var(--mono); font-size: 13px; flex-wrap: wrap; }
+    .nav-links a { color: var(--muted); padding: 6px 2px; }
+    .hero { padding: 42px 0 30px; text-align: left; }
+    .hero-top { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; flex-wrap: wrap; margin-bottom: 20px; }
+    h1 { font-family: var(--mono); font-size: clamp(2.5rem, 6vw, 4rem); margin: 8px 0 8px; line-height: 1.05; letter-spacing: -0.03em; }
+    .tagline { color: var(--muted); max-width: 60ch; font-size: 17px; margin: 0; }
+    .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 22px 0; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; border-left: 4px solid var(--green); }
+    .kpi.warn { border-left-color: var(--amber); }
+    .kpi.crit { border-left-color: var(--crimson); }
+    .kpi strong { display: block; font-family: var(--mono); font-size: 22px; color: var(--text); }
+    .kpi span { font-size: 13px; color: var(--muted); }
+    .video-shell { background: #0a101d; border: 1px solid var(--border); border-radius: 14px; overflow: hidden; margin-top: 16px; }
+    .video-shell video { width: 100%; height: auto; display: block; aspect-ratio: 16/9; }
+    .video-ctrl { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; background: var(--surface); border-top: 1px solid var(--border); font-family: var(--mono); font-size: 12px; color: var(--muted); }
+    .copy-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 14px; font-family: var(--mono); font-size: 13px; overflow-x: auto;
+    }
+    .copy-bar code { color: #6ee7b7; white-space: nowrap; }
+    button.btn {
+      font-family: var(--mono); font-size: 13px; font-weight: 700; min-height: 44px; padding: 0 14px;
+      border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); cursor: pointer;
+    }
+    button.btn:hover { border-color: var(--green); }
+    button.btn-go { background: #0c3326; border-color: var(--green); color: #6ee7b7; }
+    section { padding: 34px 0; border-top: 1px solid var(--border); }
+    h2 { font-family: var(--mono); font-size: 22px; margin: 0 0 8px; }
+    .sub { color: var(--muted); margin: 0 0 18px; font-size: 15px; }
+    .builder { display: grid; grid-template-columns: 0.95fr 1.15fr; gap: 18px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    .probe-toggles { display: grid; gap: 10px; margin-bottom: 16px; }
+    .probe-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+      min-height: 44px;
+    }
+    .probe-row label { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-size: 14px; cursor: pointer; }
+    .probe-row input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--green); }
+    .probe-row span { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+    .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .field label { display: block; font-family: var(--mono); font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .field input {
+      width: 100%; min-height: 42px; padding: 6px 10px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text); font-family: var(--mono); font-size: 14px;
+    }
+    pre.out {
+      margin: 0; background: #0a101d; border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.48; color: #dbeafe;
+      max-height: 360px;
+    }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-family: var(--mono); font-size: 12px; color: #6ee7b7; text-transform: uppercase; background: #10192b; }
+    td code { font-family: var(--mono); font-size: 13px; color: #fde68a; }
+    .issues { display: grid; gap: 12px; }
+    .issue {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    .badge { font-family: var(--mono); font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(245,158,11,0.45); color: #fcd34d; margin-right: 6px; }
+    footer { padding: 28px 0 40px; border-top: 1px solid var(--border); font-family: var(--mono); font-size: 13px; color: var(--muted); }
+    @media (max-width: 860px) {
+      .kpis { grid-template-columns: repeat(2, 1fr); }
+      .builder, .field-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 480px) { .kpis { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="logo" href="#top">sonda <span class="status-pill">● 5 PROTOCOLS</span></a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#builder">Config Builder</a>
+        <a href="#api">CLI Table</a>
+        <a href="#skill">Skill</a>
+        <a href="#agent">Issues</a>
+        <a href="https://github.com/tedin7/sonda">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="wrap">
+    <div class="hero">
+      <div class="hero-top">
+        <div>
+          <span class="status-pill">PACKAGE: blood_probe · ZERO UNSAFE · ZERO FFI</span>
+          <h1>sonda</h1>
+          <p class="tagline">Multi-protocol wire-level healthcheck CLI &amp; single-threaded <code>epoll</code> daemon in pure Blood. Replaces <code>mongosh</code>, <code>pg_isready</code>, <code>redis-cli</code>, and <code>curl</code> with one 577 KiB native binary.</p>
+        </div>
+      </div>
+      <div class="copy-bar">
+        <code id="install-cmd">git clone https://github.com/tedin7/sonda &amp;&amp; cd sonda &amp;&amp; blood build --release -o target/blood-probe</code>
+        <button class="btn btn-go" type="button" data-copy="install-cmd">Copy</button>
+      </div>
+      <div class="kpis">
+        <div class="kpi"><strong>577 KiB</strong><span>release binary size</span></div>
+        <div class="kpi"><strong>721 KiB</strong><span>live daemon PSS (~0.7 MiB)</span></div>
+        <div class="kpi warn"><strong>266 µs</strong><span>TCP loopback median</span></div>
+        <div class="kpi crit"><strong>865 µs</strong><span>Mongo OP_MSG vs &gt;1s mongosh</span></div>
+      </div>
+      <div class="video-shell">
+        <video id="demo-video" src="site/demo.mp4" autoplay loop muted playsinline poster="site/headline.png" aria-label="Animated sonda mission control diagram showing 5 parallel wire probes"></video>
+        <div class="video-ctrl">
+          <span>demo.mp4 · HTTP · PostgreSQL · Redis · MongoDB · TCP wire probes</span>
+          <button class="btn" id="video-toggle" type="button" aria-pressed="false" style="min-height:36px;">Pause</button>
+        </div>
+      </div>
+    </div>
+
+    <section id="builder">
+      <h2>Interactive Healthcheck Config Builder</h2>
+      <p class="sub">Select the wire probes you want to monitor and generate a ready-to-run <code>config.json</code> for <code>blood-probe daemon</code>.</p>
+      <div class="builder">
+        <div class="card">
+          <div class="probe-toggles">
+            <div class="probe-row"><label><input type="checkbox" checked data-probe="http"> HTTP/1.0 GET /health</label><span>port 8080</span></div>
+            <div class="probe-row"><label><input type="checkbox" checked data-probe="pg"> PostgreSQL SSLRequest</label><span>port 5432</span></div>
+            <div class="probe-row"><label><input type="checkbox" checked data-probe="redis"> Redis RESP PING</label><span>port 6379</span></div>
+            <div class="probe-row"><label><input type="checkbox" checked data-probe="mongo"> MongoDB OP_MSG (2013)</label><span>port 27017</span></div>
+            <div class="probe-row"><label><input type="checkbox" data-probe="tcp"> TCP epoll connect</label><span>port 9000</span></div>
+          </div>
+          <div class="field-grid">
+            <div class="field"><label for="cfg-host">Target host</label><input id="cfg-host" value="127.0.0.1"></div>
+            <div class="field"><label for="cfg-timeout">timeout_ms</label><input id="cfg-timeout" type="number" min="100" max="10000" value="1500"></div>
+            <div class="field"><label for="cfg-interval">interval_ms</label><input id="cfg-interval" type="number" min="1000" max="120000" value="10000"></div>
+            <div class="field"><label for="cfg-port">Daemon port</label><input id="cfg-port" type="number" min="1024" max="65535" value="9199"></div>
+          </div>
+        </div>
+        <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-family:var(--mono);font-size:13px;color:var(--muted);">config.json (ready for /etc/blood-probe/config.json)</span>
+            <button class="btn btn-go" type="button" data-copy="cfg-output">Copy JSON</button>
+          </div>
+          <pre id="cfg-output" class="out"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="api">
+      <h2>You need | You write</h2>
+      <p class="sub">Minimal capabilities: <code>[.Clock, .Env, .Fs, .Net, .Stdio]</code>. No <code>.Process</code>, no <code>.Scheduler</code> in production.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>You need</th><th>You write</th></tr></thead>
+          <tbody>
+            <tr><td>Probe PostgreSQL without credentials</td><td><code>blood-probe once --kind pg --host 127.0.0.1 --port 5432</code></td></tr>
+            <tr><td>Probe MongoDB via native OP_MSG</td><td><code>blood-probe once --kind mongo --host 127.0.0.1 --port 27017</code></td></tr>
+            <tr><td>Probe Redis with secret from env var</td><td><code>blood-probe once --kind redis --host 127.0.0.1 --port 6379 --auth-env REDIS_PASSWORD</code></td></tr>
+            <tr><td>Check ClickHouse HTTP body substring</td><td><code>blood-probe once --kind http --host 127.0.0.1 --port 8123 --path /ping --expect Ok.</code></td></tr>
+            <tr><td>One-shot batch check across fleet</td><td><code>blood-probe check /etc/blood-probe/config.json</code></td></tr>
+            <tr><td>Persistent daemon serving /health &amp; /status</td><td><code>blood-probe daemon /etc/blood-probe/config.json</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="skill">
+      <h2>Agent Skill</h2>
+      <p class="sub">Install sonda's wire-protocol guide, capability constraints, and verification commands in one command.</p>
+      <div class="copy-bar">
+        <code id="skill-cmd">npx skills add tedin7/sonda</code>
+        <button class="btn btn-go" type="button" data-copy="skill-cmd">Copy</button>
+      </div>
+    </section>
+
+    <section id="agent">
+      <h2>Send your agent</h2>
+      <p class="sub">Live open issues from <code>tedin7/sonda</code>. Copy a scoped agent prompt with one click.</p>
+      <div id="issues-container" class="issues">
+        <div class="issue"><div><strong>#3 Improve config.json validation diagnostics with target index and field name</strong><div><span class="badge">good first issue</span></div></div><button class="btn" type="button" data-prompt="Clone https://github.com/tedin7/sonda, read JOIN.md and docs/ROADMAP.md, implement issue #3 (config.json validation diagnostics with target index and field name), keep caps unchanged, run blood check --all-errors && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test, and open a PR.">Copy prompt</button></div>
+        <div class="issue"><div><strong>#2 Add Prometheus exposition endpoint (GET /metrics) to the daemon HTTP server</strong><div><span class="badge">good first issue</span></div></div><button class="btn" type="button" data-prompt="Clone https://github.com/tedin7/sonda, read JOIN.md and docs/ROADMAP.md, implement issue #2 (GET /metrics Prometheus exposition endpoint), keep caps unchanged, run blood check --all-errors && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test, and open a PR.">Copy prompt</button></div>
+        <div class="issue"><div><strong>#1 Add Redis ACL username + password support (AUTH &lt;user&gt; &lt;pass&gt;)</strong><div><span class="badge">good first issue</span></div></div><button class="btn" type="button" data-prompt="Clone https://github.com/tedin7/sonda, read JOIN.md and docs/ROADMAP.md, implement issue #1 (Redis ACL AUTH <user> <pass>), keep caps unchanged, run blood check --all-errors && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test, and open a PR.">Copy prompt</button></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    sonda (blood_probe) · MIT License · Independent Blood project · <a href="llms.txt">llms.txt</a> · <a href="JOIN.md">JOIN.md</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="SECURITY.md">Security</a>
+  </footer>
+
+  <script>
+    (function () {
+      const copy = (txt, btn) => {
+        if (!navigator.clipboard) return;
+        navigator.clipboard.writeText(txt).then(() => {
+          const old = btn.textContent; btn.textContent = "Copied"; setTimeout(() => btn.textContent = old, 1400);
+        });
+      };
+      document.querySelectorAll("[data-copy]").forEach(btn => {
+        btn.addEventListener("click", () => copy(document.getElementById(btn.dataset.copy).textContent, btn));
+      });
+      const bindPrompts = () => document.querySelectorAll("[data-prompt]").forEach(b => b.addEventListener("click", () => copy(b.dataset.prompt, b)));
+      bindPrompts();
+
+      const vid = document.getElementById("demo-video");
+      const tog = document.getElementById("video-toggle");
+      if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        vid.pause(); tog.textContent = "Play"; tog.setAttribute("aria-pressed", "true");
+      }
+      tog.addEventListener("click", () => {
+        if (vid.paused) { vid.play(); tog.textContent = "Pause"; tog.setAttribute("aria-pressed", "false"); }
+        else { vid.pause(); tog.textContent = "Play"; tog.setAttribute("aria-pressed", "true"); }
+      });
+
+      const defs = {
+        http: h => ({ name: "api-http", kind: "http", host: h, port: 8080, path: "/health", expect: "ok", expect_status: 200 }),
+        pg: h => ({ name: "primary-pg", kind: "pg", host: h, port: 5432 }),
+        redis: h => ({ name: "cache-redis", kind: "redis", host: h, port: 6379, auth_env: "REDIS_PASSWORD" }),
+        mongo: h => ({ name: "docs-mongo", kind: "mongo", host: h, port: 27017 }),
+        tcp: h => ({ name: "edge-tcp", kind: "tcp", host: h, port: 9000 }),
+      };
+      const renderCfg = () => {
+        const host = document.getElementById("cfg-host").value.trim() || "127.0.0.1";
+        const timeout = Math.max(100, Number(document.getElementById("cfg-timeout").value) || 1500);
+        const interval = Math.max(1000, Number(document.getElementById("cfg-interval").value) || 10000);
+        const port = Math.min(65535, Math.max(1024, Number(document.getElementById("cfg-port").value) || 9199));
+        const targets = [];
+        document.querySelectorAll("[data-probe]").forEach(cb => {
+          if (cb.checked) {
+            const t = defs[cb.dataset.probe](host);
+            t.timeout_ms = timeout;
+            t.interval_ms = interval;
+            targets.push(t);
+          }
+        });
+        document.getElementById("cfg-output").textContent = JSON.stringify({
+          listen_host: "127.0.0.1",
+          listen_port: port,
+          default_timeout_ms: timeout,
+          default_interval_ms: interval,
+          targets: targets
+        }, null, 2);
+      };
+      document.querySelectorAll("[data-probe], #cfg-host, #cfg-timeout, #cfg-interval, #cfg-port").forEach(el => {
+        el.addEventListener("input", renderCfg);
+        el.addEventListener("change", renderCfg);
+      });
+      renderCfg();
+
+      fetch("https://api.github.com/repos/tedin7/sonda/issues?state=open&per_page=10")
+        .then(r => r.ok ? r.json() : null)
+        .then(items => {
+          if (!Array.isArray(items) || !items.length) return;
+          const wrap = document.getElementById("issues-container");
+          wrap.innerHTML = "";
+          items.filter(i => !i.pull_request).forEach(issue => {
+            const row = document.createElement("div"); row.className = "issue";
+            const left = document.createElement("div");
+            const st = document.createElement("strong");
+            const a = document.createElement("a"); a.href = issue.html_url; a.textContent = "#" + issue.number + " " + issue.title;
+            st.appendChild(a);
+            const badges = document.createElement("div");
+            (issue.labels || []).forEach(lb => { const s = document.createElement("span"); s.className = "badge"; s.textContent = lb.name; badges.appendChild(s); });
+            left.appendChild(st); left.appendChild(badges);
+            const btn = document.createElement("button"); btn.className = "btn"; btn.type = "button"; btn.textContent = "Copy prompt";
+            btn.dataset.prompt = "Clone https://github.com/tedin7/sonda, read JOIN.md, docs/ROADMAP.md, and llms.txt, solve issue #" + issue.number + " (" + issue.title + "), run blood check --all-errors && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test, and open a PR.";
+            row.appendChild(left); row.appendChild(btn); wrap.appendChild(row);
+          });
+          bindPrompts();
+        }).catch(() => {});
+    })();
+  </script>
+</body>
+</html>

@@ -1,12 +1,34 @@
+[![sonda — Mission Control multi-protocol healthcheck prober in pure Blood](site/headline.png)](https://tedin7.github.io/sonda/)
+
 # sonda
 
 [![CI](https://github.com/tedin7/sonda/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/sonda/actions/workflows/ci.yml)
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/sonda.svg)](https://bloodpkg.org/pkg/tedin7/sonda/)
 
-[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+[Live Site](https://tedin7.github.io/sonda/) · [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [Skill](skills/sonda/SKILL.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [llms.txt](llms.txt)
 
 A fast, ultra-lightweight, memory-safe multi-protocol healthcheck prober CLI and
 daemon written in pure [Blood](https://github.com/anomalyco/blood) (`v0.0.23`).
+
+## You need | You write
+
+| You need | You write |
+|---|---|
+| Probe PostgreSQL without credentials | `blood-probe once --kind pg --host 127.0.0.1 --port 5432` |
+| Probe MongoDB via native `OP_MSG` | `blood-probe once --kind mongo --host 127.0.0.1 --port 27017` |
+| Probe Redis with env-var password | `blood-probe once --kind redis --host 127.0.0.1 --port 6379 --auth-env REDIS_PASSWORD` |
+| One-shot batch check | `blood-probe check /etc/blood-probe/config.json` |
+| Persistent `epoll` daemon | `blood-probe daemon /etc/blood-probe/config.json` |
+
+### Agent Skill & Help Build It
+
+```sh
+npx skills add tedin7/sonda
+```
+
+```text
+Clone https://github.com/tedin7/sonda, read JOIN.md, docs/ROADMAP.md, and llms.txt, pick an open good first issue, keep caps unchanged, run blood check --all-errors . && blood lint . && BLOOD_NO_VERDICT_CACHE=1 blood test ., and open a PR.
+```
 
 > **Note:** `sonda` (package `blood_probe`) is an **independent project, not part of Blood** or the
 > official Blood organization.

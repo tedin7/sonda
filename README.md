@@ -7,6 +7,15 @@
 
 [Live Site](https://tedin7.github.io/sonda/) · [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [Skill](skills/sonda/SKILL.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [llms.txt](llms.txt)
 
+<p align="center">
+  <a href="https://tedin7.github.io/sonda/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="sonda live demo preview">
+    </picture>
+  </a>
+</p>
+
 A fast, ultra-lightweight, memory-safe multi-protocol healthcheck prober CLI and
 daemon written in pure [Blood](https://github.com/anomalyco/blood) (`v0.0.23`).
 

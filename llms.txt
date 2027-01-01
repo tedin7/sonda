@@ -1,0 +1,44 @@
+# sonda
+
+> Fast, memory-safe multi-protocol healthcheck prober CLI and `epoll` daemon in pure Blood speaking HTTP, TCP, Redis, PostgreSQL, and MongoDB wire protocols.
+
+## Package
+
+- Repo: https://github.com/tedin7/sonda
+- Package name: `blood_probe` (`v0.1.0`)
+- Production capabilities: `caps: [.Clock, .Env, .Fs, .Net, .Stdio]` (`test_caps: [.Scheduler]`)
+- Dependencies: none (zero `unsafe`, zero FFI, zero child processes)
+- License: MIT
+- Toolchain: Blood `0.0.28`
+
+## CLI
+
+- `blood-probe once --kind <http|tcp|redis|pg|mongo> --host <host> --port <u16> [--path </health>] [--expect <substr>] [--expect-status <code>] [--auth-env <ENV>] [--timeout-ms <ms>] [--name <label>]`
+- `blood-probe check <config.json>`
+- `blood-probe daemon <config.json>` (serves `GET /health` and `GET /status` on `listen_host:listen_port`)
+
+## Key Modules
+
+- `src/model.blood`: `ProbeKind`, `TargetConfig`, `DaemonConfig`, `ProbeOutcome`, `TargetState`
+- `src/wire.blood`: `build_http_request`, `parse_http_response`, `build_resp_command`, `build_redis_ping`, `build_redis_auth`, `check_resp_simple`, `build_pg_ssl_request`, `check_pg_ssl_reply`, MongoDB `OP_MSG` helpers
+- `src/probe.blood`: `run_probe`, `run_probe_with_poller`
+- `src/config.blood`: `parse_config_json`, `load_config_file`
+- `src/json_out.blood`: `encode_once_json`, `encode_check_json`, `encode_health_json`, `encode_status_json`
+- `src/daemon.blood`: `run_daemon`, `run_daemon_with_listener`
+- `src/http_server.blood`: `parse_http_request_line`, `serve_http_client`
+
+## Development
+
+```sh
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release -o target/blood-probe
+```
+
+## Docs
+
+- [JOIN.md](JOIN.md): coding-agent onboarding and contributor workflow
+- [docs/ROADMAP.md](docs/ROADMAP.md): current capabilities and roadmap
+- [CONTRIBUTING.md](CONTRIBUTING.md): contribution guidelines and PR checklist
+- [README.md](README.md): protocols, benchmarks, and systemd setup

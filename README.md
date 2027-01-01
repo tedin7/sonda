@@ -1,6 +1,9 @@
 # sonda
 
+[![CI](https://github.com/tedin7/sonda/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/sonda/actions/workflows/ci.yml)
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/sonda.svg)](https://bloodpkg.org/pkg/tedin7/sonda/)
+
+[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
 
 A fast, ultra-lightweight, memory-safe multi-protocol healthcheck prober CLI and
 daemon written in pure [Blood](https://github.com/anomalyco/blood) (`v0.0.23`).
